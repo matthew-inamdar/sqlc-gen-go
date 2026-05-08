@@ -342,6 +342,10 @@ func generateFlat(req *plugin.GenerateRequest, options *opts.Options, enums []En
 }
 
 func generateSplitPackages(req *plugin.GenerateRequest, options *opts.Options, enums []Enum, structs []Struct, queries []Query) (*plugin.GenerateResponse, error) {
+	if options.Out == "" {
+		return nil, errors.New("emit_split_packages requires the out option to be set to a valid Go import path (e.g. github.com/example/db/queries)")
+	}
+
 	sqlpkg := parseDriver(options.SqlPackage)
 
 	if usesCopyFrom(queries) && !sqlpkg.IsPGX() && options.SqlDriver != opts.SQLDriverGoSQLDriverMySQL {

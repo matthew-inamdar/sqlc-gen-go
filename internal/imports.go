@@ -70,7 +70,16 @@ type importer struct {
 // parentImportPath returns the import path for the parent models package.
 // It uses the Out option as the base Go import path for the root package.
 func (i *importer) parentImportPath() string {
+	if i.Options.Out == "" {
+		return ""
+	}
 	return i.Options.Out
+}
+
+// canImportParent returns true if the importer is in split package mode
+// and has a valid (non-empty) parent import path configured.
+func (i *importer) canImportParent() bool {
+	return i.SplitPackage && i.ParentPackage != "" && i.parentImportPath() != ""
 }
 
 // needsParentImport checks whether any of the given queries reference
@@ -313,6 +322,11 @@ func (i *importer) interfaceImports() fileImports {
 
 	std["context"] = struct{}{}
 
+	// When in split package mode, add import for parent models package
+	if i.canImportParent() && i.needsParentImport(i.Queries) {
+		pkg[ImportSpec{Path: i.parentImportPath()}] = struct{}{}
+	}
+
 	return sortedImports(std, pkg)
 }
 
@@ -452,7 +466,7 @@ func (i *importer) queryImports(filename string) fileImports {
 	}
 
 	// When in split package mode, add import for parent models package
-	if i.SplitPackage && i.ParentPackage != "" && i.needsParentImport(gq) {
+	if i.canImportParent() && i.needsParentImport(gq) {
 		pkg[ImportSpec{Path: i.parentImportPath()}] = struct{}{}
 	}
 
@@ -491,7 +505,7 @@ func (i *importer) copyfromImports() fileImports {
 		pkg[ImportSpec{Path: "github.com/hexon/mysqltsv"}] = struct{}{}
 	}
 
-	if i.SplitPackage && i.ParentPackage != "" && i.needsParentImport(copyFromQueries) {
+	if i.canImportParent() && i.needsParentImport(copyFromQueries) {
 		pkg[ImportSpec{Path: i.parentImportPath()}] = struct{}{}
 	}
 
@@ -545,7 +559,7 @@ func (i *importer) batchImports() fileImports {
 		pkg[ImportSpec{Path: "github.com/jackc/pgx/v5"}] = struct{}{}
 	}
 
-	if i.SplitPackage && i.ParentPackage != "" && i.needsParentImport(batchQueries) {
+	if i.canImportParent() && i.needsParentImport(batchQueries) {
 		pkg[ImportSpec{Path: i.parentImportPath()}] = struct{}{}
 	}
 
