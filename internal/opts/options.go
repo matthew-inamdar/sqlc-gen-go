@@ -47,6 +47,7 @@ type Options struct {
 	OmitUnusedStructs            bool              `json:"omit_unused_structs,omitempty" yaml:"omit_unused_structs"`
 	BuildTags                    string            `json:"build_tags,omitempty" yaml:"build_tags"`
 	Initialisms                  *[]string         `json:"initialisms,omitempty" yaml:"initialisms"`
+	EmitSplitPackages            bool              `json:"emit_split_packages,omitempty" yaml:"emit_split_packages"`
 
 	InitialismsMap map[string]struct{} `json:"-" yaml:"-"`
 }

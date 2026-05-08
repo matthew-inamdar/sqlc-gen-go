@@ -4,9 +4,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/sqlc-dev/sqlc-gen-go/internal/opts"
 	"github.com/sqlc-dev/plugin-sdk-go/metadata"
 	"github.com/sqlc-dev/plugin-sdk-go/plugin"
+
+	"github.com/sqlc-dev/sqlc-gen-go/internal/opts"
 )
 
 type QueryValue struct {
@@ -267,6 +268,9 @@ type Query struct {
 	Arg          QueryValue
 	// Used for :copyfrom
 	Table *plugin.Identifier
+	// PackagePath is the sub-package path when emit_split_packages is enabled.
+	// e.g., "svc1" or "api/handler1"
+	PackagePath string
 }
 
 func (q Query) hasRetType() bool {

@@ -6,11 +6,12 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/sqlc-dev/sqlc-gen-go/internal/opts"
-	"github.com/sqlc-dev/plugin-sdk-go/sdk"
-	"github.com/sqlc-dev/sqlc-gen-go/internal/inflection"
 	"github.com/sqlc-dev/plugin-sdk-go/metadata"
 	"github.com/sqlc-dev/plugin-sdk-go/plugin"
+	"github.com/sqlc-dev/plugin-sdk-go/sdk"
+
+	"github.com/sqlc-dev/sqlc-gen-go/internal/inflection"
+	"github.com/sqlc-dev/sqlc-gen-go/internal/opts"
 )
 
 func buildEnums(req *plugin.GenerateRequest, options *opts.Options) []Enum {
@@ -191,17 +192,29 @@ func buildQueries(req *plugin.GenerateRequest, options *opts.Options, structs []
 			continue
 		}
 
+		// When split packages is enabled, parse the prefix from the query name
+		// e.g., "svc1_GetUser" -> pkgPath="svc1", methodName="GetUser"
+		var pkgPath, methodName string
+		if options.EmitSplitPackages {
+			pkgPath, methodName = ParseQueryPrefix(query.Name)
+			if pkgPath == "" {
+				return nil, fmt.Errorf("query %q must have a package prefix when emit_split_packages is enabled (e.g., svc1_GetUser)", query.Name)
+			}
+		} else {
+			methodName = query.Name
+		}
+
 		var constantName string
 		if options.EmitExportedQueries {
-			constantName = sdk.Title(query.Name)
+			constantName = sdk.Title(methodName)
 		} else {
-			constantName = sdk.LowerTitle(query.Name)
+			constantName = sdk.LowerTitle(methodName)
 		}
 
 		comments := query.Comments
 		if options.EmitSqlAsComment {
 			if len(comments) == 0 {
-				comments = append(comments, query.Name)
+				comments = append(comments, methodName)
 			}
 			comments = append(comments, " ")
 			scanner := bufio.NewScanner(strings.NewReader(query.Text))
@@ -217,12 +230,13 @@ func buildQueries(req *plugin.GenerateRequest, options *opts.Options, structs []
 		gq := Query{
 			Cmd:          query.Cmd,
 			ConstantName: constantName,
-			FieldName:    sdk.LowerTitle(query.Name) + "Stmt",
-			MethodName:   query.Name,
+			FieldName:    sdk.LowerTitle(methodName) + "Stmt",
+			MethodName:   methodName,
 			SourceName:   query.Filename,
 			SQL:          query.Text,
 			Comments:     comments,
 			Table:        query.InsertIntoTable,
+			PackagePath:  pkgPath,
 		}
 		sqlpkg := parseDriver(options.SqlPackage)
 
