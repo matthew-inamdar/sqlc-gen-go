@@ -10,10 +10,11 @@ import (
 	"strings"
 	"text/template"
 
-	"github.com/sqlc-dev/sqlc-gen-go/internal/opts"
-	"github.com/sqlc-dev/plugin-sdk-go/sdk"
 	"github.com/sqlc-dev/plugin-sdk-go/metadata"
 	"github.com/sqlc-dev/plugin-sdk-go/plugin"
+	"github.com/sqlc-dev/plugin-sdk-go/sdk"
+
+	"github.com/sqlc-dev/sqlc-gen-go/internal/opts"
 )
 
 type tmplCtx struct {
@@ -164,6 +165,13 @@ func validate(options *opts.Options, enums []Enum, structs []Struct, queries []Q
 }
 
 func generate(req *plugin.GenerateRequest, options *opts.Options, enums []Enum, structs []Struct, queries []Query) (*plugin.GenerateResponse, error) {
+	if options.EmitSplitPackages {
+		return generateSplitPackages(req, options, enums, structs, queries)
+	}
+	return generateFlat(req, options, enums, structs, queries)
+}
+
+func generateFlat(req *plugin.GenerateRequest, options *opts.Options, enums []Enum, structs []Struct, queries []Query) (*plugin.GenerateResponse, error) {
 	i := &importer{
 		Options: options,
 		Queries: queries,
@@ -323,6 +331,263 @@ func generate(req *plugin.GenerateRequest, options *opts.Options, enums []Enum, 
 	}
 	resp := plugin.GenerateResponse{}
 
+	for filename, code := range output {
+		resp.Files = append(resp.Files, &plugin.File{
+			Name:     filename,
+			Contents: []byte(code),
+		})
+	}
+
+	return &resp, nil
+}
+
+func generateSplitPackages(req *plugin.GenerateRequest, options *opts.Options, enums []Enum, structs []Struct, queries []Query) (*plugin.GenerateResponse, error) {
+	sqlpkg := parseDriver(options.SqlPackage)
+
+	if usesCopyFrom(queries) && !sqlpkg.IsPGX() && options.SqlDriver != opts.SQLDriverGoSQLDriverMySQL {
+		return nil, errors.New(":copyfrom is only supported by pgx and github.com/go-sql-driver/mysql")
+	}
+
+	if usesCopyFrom(queries) && options.SqlDriver == opts.SQLDriverGoSQLDriverMySQL {
+		if err := checkNoTimesForMySQLCopyFrom(queries); err != nil {
+			return nil, err
+		}
+		sqlpkg = opts.SQLDriverGoSQLDriverMySQL
+	}
+
+	if usesBatch(queries) && !sqlpkg.IsPGX() {
+		return nil, errors.New(":batch* commands are only supported by pgx")
+	}
+
+	output := map[string]string{}
+
+	// Generate root package: models only (no db.go, no queries)
+	{
+		i := &importer{
+			Options: options,
+			Queries: nil,
+			Enums:   enums,
+			Structs: structs,
+		}
+
+		tctx := tmplCtx{
+			EmitJSONTags:        options.EmitJsonTags,
+			JsonTagsIDUppercase: options.JsonTagsIdUppercase,
+			EmitDBTags:          options.EmitDbTags,
+			EmitEnumValidMethod: options.EmitEnumValidMethod,
+			EmitAllEnumValues:   options.EmitAllEnumValues,
+			SQLDriver:           sqlpkg,
+			Q:                   "`",
+			Package:             options.Package,
+			Enums:               enums,
+			Structs:             structs,
+			SqlcVersion:         req.SqlcVersion,
+			BuildTags:           options.BuildTags,
+			OmitSqlcVersion:     options.OmitSqlcVersion,
+		}
+
+		funcMap := template.FuncMap{
+			"lowerTitle":          sdk.LowerTitle,
+			"comment":             sdk.DoubleSlashComment,
+			"escape":              sdk.EscapeBacktick,
+			"imports":             i.Imports,
+			"hasImports":          i.HasImports,
+			"hasPrefix":           strings.HasPrefix,
+			"dbarg":               tctx.codegenDbarg,
+			"emitPreparedQueries": tctx.codegenEmitPreparedQueries,
+			"queryMethod":         tctx.codegenQueryMethod,
+			"queryRetval":         tctx.codegenQueryRetval,
+		}
+
+		tmpl := template.Must(
+			template.New("table").
+				Funcs(funcMap).
+				ParseFS(
+					templates,
+					"templates/*.tmpl",
+					"templates/*/*.tmpl",
+				),
+		)
+
+		modelsFileName := "models.go"
+		if options.OutputModelsFileName != "" {
+			modelsFileName = options.OutputModelsFileName
+		}
+
+		var b bytes.Buffer
+		w := bufio.NewWriter(&b)
+		tctx.SourceName = modelsFileName
+		err := tmpl.ExecuteTemplate(w, "modelsFile", &tctx)
+		w.Flush()
+		if err != nil {
+			return nil, err
+		}
+		code, err := format.Source(b.Bytes())
+		if err != nil {
+			fmt.Println(b.String())
+			return nil, fmt.Errorf("source error: %w", err)
+		}
+		output[modelsFileName] = string(code)
+	}
+
+	// Collect model type names for qualifying references in sub-packages
+	modelTypes := map[string]struct{}{}
+	for _, s := range structs {
+		modelTypes[s.Name] = struct{}{}
+	}
+	for _, e := range enums {
+		modelTypes[e.Name] = struct{}{}
+		modelTypes["Null"+e.Name] = struct{}{}
+	}
+
+	// Group queries by package path
+	pkgQueries := map[string][]Query{}
+	for _, q := range queries {
+		pkgQueries[q.PackagePath] = append(pkgQueries[q.PackagePath], q)
+	}
+
+	// Generate sub-packages
+	for pkgPath, subQueries := range pkgQueries {
+		// Qualify model type references with parent package name
+		subQueries = qualifyModelTypes(subQueries, modelTypes, options.Package)
+		pkgName := PackageNameFromPath(pkgPath)
+
+		subI := &importer{
+			Options:       options,
+			Queries:       subQueries,
+			Enums:         enums,
+			Structs:       structs,
+			SplitPackage:  true,
+			ParentPackage: options.Package,
+		}
+
+		subTctx := tmplCtx{
+			EmitInterface:             options.EmitInterface,
+			EmitJSONTags:              options.EmitJsonTags,
+			JsonTagsIDUppercase:       options.JsonTagsIdUppercase,
+			EmitDBTags:                options.EmitDbTags,
+			EmitPreparedQueries:       options.EmitPreparedQueries,
+			EmitEmptySlices:           options.EmitEmptySlices,
+			EmitMethodsWithDBArgument: options.EmitMethodsWithDbArgument,
+			EmitEnumValidMethod:       options.EmitEnumValidMethod,
+			EmitAllEnumValues:         options.EmitAllEnumValues,
+			UsesCopyFrom:              usesCopyFrom(subQueries),
+			UsesBatch:                 usesBatch(subQueries),
+			SQLDriver:                 sqlpkg,
+			Q:                         "`",
+			Package:                   pkgName,
+			Enums:                     nil, // enums live in root package
+			Structs:                   nil, // structs live in root package
+			SqlcVersion:               req.SqlcVersion,
+			BuildTags:                 options.BuildTags,
+			OmitSqlcVersion:           options.OmitSqlcVersion,
+			WrapErrors:                options.WrapErrors,
+		}
+
+		funcMap := template.FuncMap{
+			"lowerTitle":          sdk.LowerTitle,
+			"comment":             sdk.DoubleSlashComment,
+			"escape":              sdk.EscapeBacktick,
+			"imports":             subI.Imports,
+			"hasImports":          subI.HasImports,
+			"hasPrefix":           strings.HasPrefix,
+			"dbarg":               subTctx.codegenDbarg,
+			"emitPreparedQueries": subTctx.codegenEmitPreparedQueries,
+			"queryMethod":         subTctx.codegenQueryMethod,
+			"queryRetval":         subTctx.codegenQueryRetval,
+		}
+
+		tmpl := template.Must(
+			template.New("table").
+				Funcs(funcMap).
+				ParseFS(
+					templates,
+					"templates/*.tmpl",
+					"templates/*/*.tmpl",
+				),
+		)
+
+		executeSubPkg := func(name, templateName string) error {
+			imports := subI.Imports(name)
+			replacedQueries := replaceConflictedArg(imports, subQueries)
+
+			var b bytes.Buffer
+			w := bufio.NewWriter(&b)
+			subTctx.SourceName = name
+			subTctx.GoQueries = replacedQueries
+			err := tmpl.ExecuteTemplate(w, templateName, &subTctx)
+			w.Flush()
+			if err != nil {
+				return err
+			}
+			code, err := format.Source(b.Bytes())
+			if err != nil {
+				fmt.Println(b.String())
+				return fmt.Errorf("source error: %w", err)
+			}
+
+			if templateName == "queryFile" && options.OutputFilesSuffix != "" {
+				name += options.OutputFilesSuffix
+			}
+
+			if !strings.HasSuffix(name, ".go") {
+				name += ".go"
+			}
+			output[pkgPath+"/"+name] = string(code)
+			return nil
+		}
+
+		dbFileName := "db.go"
+		if options.OutputDbFileName != "" {
+			dbFileName = options.OutputDbFileName
+		}
+
+		if err := executeSubPkg(dbFileName, "dbFile"); err != nil {
+			return nil, err
+		}
+
+		if options.EmitInterface {
+			querierFileName := "querier.go"
+			if options.OutputQuerierFileName != "" {
+				querierFileName = options.OutputQuerierFileName
+			}
+			if err := executeSubPkg(querierFileName, "interfaceFile"); err != nil {
+				return nil, err
+			}
+		}
+
+		if subTctx.UsesCopyFrom {
+			copyfromFileName := "copyfrom.go"
+			if options.OutputCopyfromFileName != "" {
+				copyfromFileName = options.OutputCopyfromFileName
+			}
+			if err := executeSubPkg(copyfromFileName, "copyfromFile"); err != nil {
+				return nil, err
+			}
+		}
+
+		if subTctx.UsesBatch {
+			batchFileName := "batch.go"
+			if options.OutputBatchFileName != "" {
+				batchFileName = options.OutputBatchFileName
+			}
+			if err := executeSubPkg(batchFileName, "batchFile"); err != nil {
+				return nil, err
+			}
+		}
+
+		files := map[string]struct{}{}
+		for _, gq := range subQueries {
+			files[gq.SourceName] = struct{}{}
+		}
+		for source := range files {
+			if err := executeSubPkg(source, "queryFile"); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	resp := plugin.GenerateResponse{}
 	for filename, code := range output {
 		resp.Files = append(resp.Files, &plugin.File{
 			Name:     filename,

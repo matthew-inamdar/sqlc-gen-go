@@ -5,8 +5,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/sqlc-dev/sqlc-gen-go/internal/opts"
 	"github.com/sqlc-dev/plugin-sdk-go/metadata"
+
+	"github.com/sqlc-dev/sqlc-gen-go/internal/opts"
 )
 
 type fileImports struct {
@@ -58,10 +59,54 @@ func mergeImports(imps ...fileImports) [][]ImportSpec {
 }
 
 type importer struct {
-	Options *opts.Options
-	Queries []Query
-	Enums   []Enum
-	Structs []Struct
+	Options       *opts.Options
+	Queries       []Query
+	Enums         []Enum
+	Structs       []Struct
+	SplitPackage  bool
+	ParentPackage string
+}
+
+// parentImportPath returns the import path for the parent models package.
+// It uses the Out option as the base Go import path for the root package.
+func (i *importer) parentImportPath() string {
+	return i.Options.Out
+}
+
+// needsParentImport checks whether any of the given queries reference
+// types qualified with the parent package name (indicating model types).
+func (i *importer) needsParentImport(queries []Query) bool {
+	pkg := i.ParentPackage + "."
+	for _, q := range queries {
+		if q.hasRetType() {
+			if q.Ret.IsStruct() {
+				if strings.HasPrefix(trimSliceAndPointerPrefix(q.Ret.Type()), pkg) {
+					return true
+				}
+				if q.Ret.EmitStruct() {
+					for _, f := range q.Ret.Struct.Fields {
+						if strings.HasPrefix(trimSliceAndPointerPrefix(f.Type), pkg) {
+							return true
+						}
+					}
+				}
+			} else if strings.HasPrefix(trimSliceAndPointerPrefix(q.Ret.Type()), pkg) {
+				return true
+			}
+		}
+		if !q.Arg.isEmpty() {
+			if q.Arg.IsStruct() {
+				for _, f := range q.Arg.Struct.Fields {
+					if strings.HasPrefix(trimSliceAndPointerPrefix(f.Type), pkg) {
+						return true
+					}
+				}
+			} else if strings.HasPrefix(trimSliceAndPointerPrefix(q.Arg.Type()), pkg) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (i *importer) usesType(typ string) bool {
@@ -406,6 +451,11 @@ func (i *importer) queryImports(filename string) fileImports {
 		std["fmt"] = struct{}{}
 	}
 
+	// When in split package mode, add import for parent models package
+	if i.SplitPackage && i.ParentPackage != "" && i.needsParentImport(gq) {
+		pkg[ImportSpec{Path: i.parentImportPath()}] = struct{}{}
+	}
+
 	return sortedImports(std, pkg)
 }
 
@@ -439,6 +489,10 @@ func (i *importer) copyfromImports() fileImports {
 		std["sync/atomic"] = struct{}{}
 		pkg[ImportSpec{Path: "github.com/go-sql-driver/mysql"}] = struct{}{}
 		pkg[ImportSpec{Path: "github.com/hexon/mysqltsv"}] = struct{}{}
+	}
+
+	if i.SplitPackage && i.ParentPackage != "" && i.needsParentImport(copyFromQueries) {
+		pkg[ImportSpec{Path: i.parentImportPath()}] = struct{}{}
 	}
 
 	return sortedImports(std, pkg)
@@ -489,6 +543,10 @@ func (i *importer) batchImports() fileImports {
 		pkg[ImportSpec{Path: "github.com/jackc/pgx/v4"}] = struct{}{}
 	case opts.SQLDriverPGXV5:
 		pkg[ImportSpec{Path: "github.com/jackc/pgx/v5"}] = struct{}{}
+	}
+
+	if i.SplitPackage && i.ParentPackage != "" && i.needsParentImport(batchQueries) {
+		pkg[ImportSpec{Path: i.parentImportPath()}] = struct{}{}
 	}
 
 	return sortedImports(std, pkg)
